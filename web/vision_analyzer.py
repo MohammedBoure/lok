@@ -521,17 +521,26 @@ def _extract_clean_user_topic(
     visual_description: Optional[str] = None,
 ) -> str:
     """
-    Strip meta-directive instructions (phone numbers, overlay commands, trimming commands, music commands)
-    from user descriptions, returning the core subject/topic that the customer actually wants spoken about.
+    Strip director/style instructions and meta-commands (Arabic, English, French: tone/dialect coaching,
+    phone numbers, overlay commands, trimming commands, music commands) from user notes so raw parameters
+    are NEVER pasted literally into fallback narration.
     """
-    raw = " ".join(p for p in [speech_description, visual_description] if p and str(p).strip()).strip()
+    unique_parts: List[str] = []
+    for p in (speech_description, visual_description):
+        s = str(p or "").strip()
+        if not s:
+            continue
+        if any(s.lower() == prev.lower() or s.lower() in prev.lower() for prev in unique_parts):
+            continue
+        unique_parts.append(s)
+    raw = " ".join(unique_parts).strip()
     if not raw:
         return ""
 
     cleaned = raw
     # Strip phone numbers
     cleaned = re.sub(r"(?:\+213|00213|213|0)[567][\s.-]?\d{2}[\s.-]?\d{2}[\s.-]?\d{2}[\s.-]?\d{2}", "", cleaned)
-    # Strip common meta command clauses
+    # Strip Arabic, English & French director/meta command clauses
     meta_patterns = [
         r"(?:مع\s+)?(?:إظهار|اظهار|وضع|كتابة|إضافة|اضافة)\s+(?:رقم\s+الهاتف|الرقم|نص|شريط)[^.،\n]*",
         r"أريد\s+أن\s+يظهر\s+نص[^.،\n]*",
@@ -541,13 +550,24 @@ def _extract_clean_user_topic(
         r"(?:مع\s+)?(?:ترجمة\s+متزامنة|ترجمة\s+فورية|شريط\s+ترجمة|أضف\s+ترجمة|اضف\s+ترجمة)(?:\s+لكلام\s+المعلق)?",
         r"(?:قص|احذف|اقتطع|تجاوز)\s+(?:الفيديو\s+)?(?:من|أول|اول|آخر|اخر)[^.،\n]*",
         r"(?:اجعل|خليه)\s+مدة\s+الفيديو[^.،\n]*",
+        r"(?:تكلم|احكي|تحدث|تكلّم|خلي الكلام|اجعل الكلام|أسلوب الكلام|نبرة)[^.،\n]*",
+        r"(?:لا تبالغ|بدون مبالغة|بلا مبالغة|بهدوء|بكلمات بسيطة|ببساطة|لا تكرر|بدون تكرار)[^.،\n]*",
         r"أريد\s+(?:فيديو|تعليق\s+صوتي|تعليقاً|تعليقا)\s*(?:يتناسب\s+مع\s+الفيديو(?:\s+و\s*محتواه)?)?",
         r"بالدارجة(?:\s+الجزائرية)?",
+        r"\b(?:can you|could you|please|don'?t|dont|do not|be more|speak|talk|tone|style|voice|simple words|over\s*react|duplicate|repeat|give me|options|at the bottom|no music|without music|blur faces)\b[^.،\n]*",
+        r"\b(?:peux[- ]tu|parle|style|ton|sans musique|flouter|ne r[ée]p[èe]te pas|mots simples|exag[èe]re)\b[^.،\n]*",
     ]
     for pat in meta_patterns:
         cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
 
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .،:;-و")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .،,:;-و")
+    # Never inject raw English/French coaching sentences into an Arabic fallback voiceover
+    arabic_chars = len(re.findall(r"[\u0600-\u06FF]", cleaned))
+    latin_words = re.findall(r"[A-Za-z]{2,}", cleaned)
+    if arabic_chars == 0 and len(latin_words) >= 2:
+        return ""
+    if len(latin_words) >= 4 and arabic_chars < len(cleaned) * 0.35:
+        return ""
     return cleaned
 
 
@@ -582,8 +602,8 @@ def _generate_dynamic_darja_script(
     clean_topic = _extract_clean_user_topic(user_topic or directives.get("raw_text", ""))
     is_re = _is_real_estate_context(prop_feats, preset_hint, clean_topic)
 
-    # If non-real-estate topic was explicitly requested by customer, generate general-purpose script around their topic!
-    if clean_topic and not is_re:
+    # If non-real-estate topic was explicitly requested by customer, use only a short clean noun phrase (<= 6 words)
+    if clean_topic and not is_re and len(clean_topic.split()) <= 6:
         hook_tpl = random.choice(GENERAL_HOOK_TEMPLATES)
         hook = hook_tpl.format(subject=clean_topic)
         pool = list(GENERAL_SHOWCASE_TEMPLATES)
@@ -609,11 +629,9 @@ def _generate_dynamic_darja_script(
     else:
         view_str = "في حي هادئ وقريب من كامل الخدمات اليومية"
 
-    # Phase 1: Dynamic Hook / Introduction
+    # Phase 1: Dynamic Hook / Introduction (never paste raw user instructions at the start!)
     hook_tpl = random.choice(HOOK_TEMPLATES)
     hook = hook_tpl.format(prop_type=prop_type, unit_str=unit_str, view_str=view_str)
-    if clean_topic and clean_topic not in hook and len(clean_topic.split()) >= 2:
-        hook = f"{hook} {clean_topic}."
 
     # Phase 2: Walkthrough progression scaled dynamically to available duration
     tour_segments: List[str] = []
@@ -902,22 +920,15 @@ def _get_smart_fallback(
     clean_user_topic = _extract_clean_user_topic(speech_description, visual_description)
     is_re = _is_real_estate_context(prop_feats, preset_hint, f"{speech_description or ''} {visual_description or ''}")
 
-    # Synthesize fallback script dynamically based on duration, customer topic, and directives
+    # Synthesize fallback script dynamically without ever prepending raw user instructions verbatim
     if speech_description and speech_description.strip():
-        if directives.get("is_meta_prompt") or is_darja_or_walkthrough:
-            script = _generate_dynamic_darja_script(
-                speech_duration=speech_duration,
-                prop_feats=prop_feats,
-                directives=directives,
-                preset_hint=preset_hint,
-                user_topic=clean_user_topic,
-            )
-        else:
-            intent = (clean_user_topic or speech_description).strip().rstrip(".،")
-            if is_re:
-                script = f"شوفو معايا هاد العقار المرتب، {intent}، بمساحات عملية ومريحة."
-            else:
-                script = f"شوفو معايا {intent}، تفاصيل واضحة وجودة عملية."
+        script = _generate_dynamic_darja_script(
+            speech_duration=speech_duration,
+            prop_feats=prop_feats,
+            directives=directives,
+            preset_hint=preset_hint,
+            user_topic=clean_user_topic,
+        )
     elif preset_hint or is_darja_or_walkthrough:
         script = _generate_dynamic_darja_script(
             speech_duration=speech_duration,
@@ -1131,7 +1142,7 @@ def infer_video_script_and_mood(
 
     clean_user_topic = _extract_clean_user_topic(speech_description, visual_description)
     is_re_prompt = _is_real_estate_context(prop_feats, preset_hint, f"{speech_description or ''} {visual_description or ''}")
-    p_type_label = prop_feats.get("property_type") or (clean_user_topic if (clean_user_topic and not is_re_prompt) else "المحتوى المعروض في الفيديو (أو العقار)")
+    p_type_label = prop_feats.get("property_type") or "المكان أو المنتج الظاهر فعلياً في أول لقطة"
     p_unit_label = f" {prop_feats['unit']}" if prop_feats.get("unit") else ""
     p_view_label = "إطلالة مباشرة على البحر" if prop_feats.get("sea_view") else "أهم التفاصيل الواقعية الظاهرة"
     dynamic_pacing_guidance = (
@@ -1150,32 +1161,20 @@ def infer_video_script_and_mood(
     intent_guidance += dynamic_pacing_guidance
 
     if speech_description and speech_description.strip():
-        if directives.get("is_meta_prompt"):
-            intent_guidance += (
-                f"\n--- USER CREATIVE & PRODUCTION DIRECTIVES (توجيهات وتعليمات إنتاجية) ---\n"
-                f"The user provided instructions: \"{speech_description.strip()}\".\n"
-                + (f"Core Customer Topic / Subject to Speak About: \"{clean_user_topic}\"\n" if clean_user_topic else "")
-                + f"CRITICAL DISENTANGLEMENT MANDATE:\n"
-                f"Do NOT speak meta-instructions literally or echo phrases like 'أريد أن يظهر نص' or phone numbers in the voiceover!\n"
-                f"Instead, compose an authentic, vivid marketing voiceover script in Algerian Darja tailored to the customer's requested topic AND the actual visual video frames.\n"
-                f"Additionally, extract any visual overlay directives (such as persistent bottom text, phone numbers, contact info, discounts).\n"
-            )
-        else:
-            intent_guidance += (
-                f"\n--- LINGUISTIC SPEECH INTENT GUIDANCE (وصف لغوي لما تريده أن يقال وليس نصاً حرفياً) ---\n"
-                f"User Linguistic Speech Guidance: \"{speech_description.strip()}\"\n"
-                f"CRITICAL INSTRUCTION: Prioritize the customer's exact topic and intent above! "
-                f"Orchestrate and expand this intent into a complete, natural spoken marketing script that coordinates with the visual "
-                f"camera movement across the net speaking duration ({speech_duration:.1f}s net speaking window out of {video_duration:.1f}s total video), conforming to the dialect and "
-                f"walkthrough perspective rules set in the Production Principles below.\n"
-            )
-
-    if visual_description and visual_description.strip():
         intent_guidance += (
-            f"\n--- LINGUISTIC VISUAL INTENT GUIDANCE (وصف ما يظهر في الفيديو وتوجيه التركيز البصري) ---\n"
-            f"User Visual Description: \"{visual_description.strip()}\"\n"
-            f"CRITICAL INSTRUCTION: Use this visual description to steer your visual focus, scene interpretation, "
-            f"and lower-third highlight badges to prioritize and showcase the specific items, scenes, or details described here.\n"
+            f"\n--- DIRECTOR PARAMETERS & FACTUAL BRIEF FROM USER (معايير التوجيه ومعلومات المنتج/العقار) ---\n"
+            f"User Brief / Parameters: \"{speech_description.strip()}\"\n"
+            f"STRICT MANDATE — HOW TO USE THIS BRIEF:\n"
+            f"1. SPEAKING & STYLE PARAMETERS: Obey every instruction about HOW to speak (dialect/Darja level, calm vs energetic, short/simple words, no overreacting, no repetition, target audience). Mirror these speaking instructions inside both 'emotional_tone' and 'emotional_prompt' so the TTS voice delivers it exactly that way.\n"
+            f"2. FACTUAL INFO (price, location, rooms, offers, specs): Do NOT dump everything at the beginning! Weave each factual detail naturally into the scene where it makes sense (e.g., mention location/type early, features while showing them, price/contact near the closing).\n"
+            f"3. NEVER QUOTE OR READ THIS BRIEF LITERALLY: Never copy, echo, translate word-for-word, or prepend the user's instructions into the opening sentence of 'script' or 'scene_scripts'. Always write fresh, natural spoken narration grounded in what the camera actually shows.\n"
+        )
+
+    if visual_description and visual_description.strip() and visual_description.strip().lower() != (speech_description or "").strip().lower():
+        intent_guidance += (
+            f"\n--- ADDITIONAL VISUAL FOCUS NOTES (ملاحظات التركيز البصري) ---\n"
+            f"User Visual Notes: \"{visual_description.strip()}\"\n"
+            f"Use these notes only to steer what visual details you emphasize — never read them literally.\n"
         )
 
     # Dynamic marketing hook & variety angle + unique variation seed so repeated runs on the same video produce fresh scripts

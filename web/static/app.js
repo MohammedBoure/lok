@@ -2199,10 +2199,10 @@
     formData.append("auto_mode", "true");
 
     if (promptText) {
-      formData.append("script", promptText);
+      // Treat the prompt box strictly as AI director parameters (how to speak + facts/info),
+      // NEVER as a literal spoken script or duplicated visual description.
       formData.append("prompt", promptText);
       formData.append("speech_description", promptText);
-      formData.append("visual_description", promptText);
 
       // Support persistent bottom text / phone number overlay if instructed
       const phoneMatch = promptText.match(/(?:0|\+?213)[567][0-9]{8}/);
